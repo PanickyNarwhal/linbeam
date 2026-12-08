@@ -1,0 +1,4 @@
+LIBRARY linbeam_filedialog
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

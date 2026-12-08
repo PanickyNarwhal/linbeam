@@ -1,6 +1,8 @@
 * text=auto eol=lf
 *.sh text eol=lf
 *.cs text eol=lf
+*.c text eol=lf
+*.def text eol=lf
 *.go text eol=lf
 *.mod text eol=lf
 *.html text eol=lf
@@ -8,4 +10,6 @@
 *.md text eol=lf
 linbeam binary
 *.png binary
+*.dll binary
+*.exe binary
 *.AppImage binary

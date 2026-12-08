@@ -29,9 +29,10 @@ type Config struct {
 	RevuMSIPath      string `json:"revu_msi_path"`
 	OCRMSIPath       string `json:"ocr_msi_path"`
 	BPXProfilePath   string `json:"bpx_profile_path"`
-	RevuInstalled    bool   `json:"revu_installed"`
-	RevuExePath      string `json:"revu_exe_path"`
-	FirstRunComplete bool   `json:"first_run_complete"`
+	RevuInstalled        bool   `json:"revu_installed"`
+	RevuExePath          string `json:"revu_exe_path"`
+	FirstRunComplete     bool   `json:"first_run_complete"`
+	DisableNativeDialogs bool   `json:"disable_native_dialogs,omitempty"`
 }
 
 func configFilePath() (string, error) {

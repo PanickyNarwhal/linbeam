@@ -10,8 +10,20 @@ mkdir -p "${APPDIR}/usr/bin"
 mkdir -p "${APPDIR}/usr/share/applications"
 mkdir -p "${APPDIR}/usr/share/icons/hicolor/256x256/apps"
 
-echo "[1/4] Building static Linux amd64 binary..."
+echo "[1/4] Building native PE shims and static Linux amd64 binary..."
 cd "${REPO_ROOT}"
+if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+    echo "Compiling linbeam_filedialog.dll and linbeam_explorer.exe with MinGW-w64..."
+    x86_64-w64-mingw32-gcc -shared -O2 -s -Wall \
+        pkg/filedialog/native/linbeam_filedialog.c \
+        pkg/filedialog/native/linbeam_filedialog.def \
+        -o pkg/filedialog/native/linbeam_filedialog.dll \
+        -lws2_32 -lole32 -luser32 -lshell32
+    x86_64-w64-mingw32-gcc -O2 -s -Wall -mwindows -municode \
+        pkg/filedialog/native/linbeam_explorer.c \
+        -o pkg/filedialog/native/linbeam_explorer.exe \
+        -lws2_32 -lshell32
+fi
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o "${DIST_DIR}/linbeam-linux-amd64" .
 chmod 0755 "${DIST_DIR}/linbeam-linux-amd64"
 cp "${DIST_DIR}/linbeam-linux-amd64" "${APPDIR}/usr/bin/linbeam"

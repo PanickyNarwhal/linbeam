@@ -25,6 +25,23 @@ jobs:
         with:
           go-version: '1.22'
 
+      - name: Install MinGW-w64 cross-compiler for Wine dialog shims
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+
+      - name: Rebuild Win64 COM & Explorer shims
+        run: |
+          x86_64-w64-mingw32-gcc -shared -O2 -s -Wall \
+            pkg/filedialog/native/linbeam_filedialog.c \
+            pkg/filedialog/native/linbeam_filedialog.def \
+            -o pkg/filedialog/native/linbeam_filedialog.dll \
+            -lws2_32 -lole32 -luser32 -lshell32
+          x86_64-w64-mingw32-gcc -O2 -s -Wall -mwindows -municode \
+            pkg/filedialog/native/linbeam_explorer.c \
+            -o pkg/filedialog/native/linbeam_explorer.exe \
+            -lws2_32 -lshell32
+
       - name: Run Go Unit Tests
         run: go test -v ./...
 

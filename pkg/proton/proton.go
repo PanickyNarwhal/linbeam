@@ -16,6 +16,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/PanickyNarwhal/linbeam/pkg/config"
+	"github.com/PanickyNarwhal/linbeam/pkg/filedialog"
 )
 
 // RunnerInfo represents an installed Proton or Wine runner.
@@ -458,6 +459,10 @@ exit 1
 
 // getEnv builds the Wine/Proton environment variables for child processes.
 func (e *Engine) getEnv(runner *RunnerInfo) []string {
+	return e.getEnvWithExtra(runner, nil)
+}
+
+func (e *Engine) getEnvWithExtra(runner *RunnerInfo, extra map[string]string) []string {
 	env := os.Environ()
 	pfx := e.WinePrefixPath()
 	_ = os.MkdirAll(pfx, 0755)
@@ -493,6 +498,10 @@ func (e *Engine) getEnv(runner *RunnerInfo) []string {
 		"WINEFSYNC":                             "1",
 		"PROTON_NO_ESYNC":                       "0",
 		"WINEDEBUG":                             "-all",
+	}
+
+	for k, v := range extra {
+		overrides[k] = v
 	}
 
 	filtered := make([]string, 0, len(env)+len(overrides))
@@ -979,10 +988,11 @@ func (e *Engine) ApplyBluebeamRegistryOverrides(onLine func(string)) error {
 	return nil
 }
 
-const signInRegistryStampFile = "linbeam_signin_v2.stamp"
+const signInRegistryStampFile = "linbeam_desktop_v3.stamp"
 
 // ApplySignInAndBrowserRegistry configures WineBrowser, http/https shell handlers, revusignin://
-// and openspinrevu:// URL protocols, SCHANNEL + .NET StrongCrypto TLS 1.2, and WebView2 policy flags
+// and openspinrevu:// URL protocols, SCHANNEL + .NET StrongCrypto TLS 1.2, WebView2 policy flags,
+// native Linux COM file/save dialogs (CLSID_FileOpenDialog/FileSaveDialog), and native folder opening
 // in a single regedit /S import.
 func (e *Engine) ApplySignInAndBrowserRegistry(onLine func(string)) error {
 	wrapperPath, _ := e.EnsureHostBrowserWrapper()
@@ -990,6 +1000,25 @@ func (e *Engine) ApplySignInAndBrowserRegistry(onLine func(string)) error {
 	browsersVal := "xdg-open,x-www-browser,firefox,google-chrome,brave-browser"
 	if escapedWrapper != "" {
 		browsersVal = escapedWrapper + "," + browsersVal
+	}
+
+	dialogRegBlock := ""
+	if err := filedialog.EnsureDialogDLL(e.DriveCPath()); err == nil {
+		dialogRegBlock = `
+[HKEY_CURRENT_USER\Software\Classes\CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}]
+@="File Open Dialog"
+
+[HKEY_CURRENT_USER\Software\Classes\CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}\InprocServer32]
+@="C:\\windows\\system32\\linbeam_filedialog.dll"
+"ThreadingModel"="Apartment"
+
+[HKEY_CURRENT_USER\Software\Classes\CLSID\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}]
+@="File Save Dialog"
+
+[HKEY_CURRENT_USER\Software\Classes\CLSID\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}\InprocServer32]
+@="C:\\windows\\system32\\linbeam_filedialog.dll"
+"ThreadingModel"="Apartment"
+`
 	}
 
 	regContent := fmt.Sprintf(`Windows Registry Editor Version 5.00
@@ -1008,6 +1037,26 @@ func (e *Engine) ApplySignInAndBrowserRegistry(onLine func(string)) error {
 
 [HKEY_CURRENT_USER\Software\Classes\https\shell\open\command]
 @="\"C:\\windows\\system32\\winebrowser.exe\" \"%%1\""
+
+[HKEY_CLASSES_ROOT\folder\shell\open\command]
+@="\"C:\\windows\\system32\\winebrowser.exe\" -nohome \"%%1\""
+
+[-HKEY_CLASSES_ROOT\folder\shell\open\ddeexec]
+
+[HKEY_CLASSES_ROOT\Directory\shell\open\command]
+@="\"C:\\windows\\system32\\winebrowser.exe\" -nohome \"%%1\""
+
+[-HKEY_CLASSES_ROOT\Directory\shell\open\ddeexec]
+
+[HKEY_CURRENT_USER\Software\Classes\folder\shell\open\command]
+@="\"C:\\windows\\system32\\winebrowser.exe\" -nohome \"%%1\""
+
+[-HKEY_CURRENT_USER\Software\Classes\folder\shell\open\ddeexec]
+
+[HKEY_CURRENT_USER\Software\Classes\Directory\shell\open\command]
+@="\"C:\\windows\\system32\\winebrowser.exe\" -nohome \"%%1\""
+
+[-HKEY_CURRENT_USER\Software\Classes\Directory\shell\open\ddeexec]
 
 [HKEY_CURRENT_USER\Software\Classes\revusignin]
 @="URL:Revu SignIn Protocol"
@@ -1044,7 +1093,7 @@ func (e *Engine) ApplySignInAndBrowserRegistry(onLine func(string)) error {
 
 [HKEY_CURRENT_USER\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments]
 "*"="--no-sandbox --disable-gpu"
-`, browsersVal)
+%s`, browsersVal, dialogRegBlock)
 
 	if err := os.MkdirAll(e.Config.CacheDir, 0755); err != nil {
 		return err
@@ -1091,6 +1140,11 @@ func (e *Engine) ApplyDarkTheme(onLine func(string)) error {
 
 // RunWine executes a program inside the Wine prefix and streams output to stdout/stderr.
 func (e *Engine) RunWine(exePath string, args ...string) error {
+	return e.RunWineWithEnv(nil, exePath, args...)
+}
+
+// RunWineWithEnv executes a program inside the Wine prefix with extra environment overrides.
+func (e *Engine) RunWineWithEnv(extraEnv map[string]string, exePath string, args ...string) error {
 	runner, err := e.GetActiveRunner()
 	if err != nil {
 		return err
@@ -1101,7 +1155,7 @@ func (e *Engine) RunWine(exePath string, args ...string) error {
 	if filepath.IsAbs(exePath) && dirExists(filepath.Dir(exePath)) {
 		cmd.Dir = filepath.Dir(exePath)
 	}
-	cmd.Env = e.getEnv(runner)
+	cmd.Env = e.getEnvWithExtra(runner, extraEnv)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.Stdin = os.Stdin

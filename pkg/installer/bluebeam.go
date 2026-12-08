@@ -14,10 +14,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/PanickyNarwhal/linbeam/pkg/config"
 	"github.com/PanickyNarwhal/linbeam/pkg/desktop"
+	"github.com/PanickyNarwhal/linbeam/pkg/filedialog"
 	"github.com/PanickyNarwhal/linbeam/pkg/proton"
 )
 
@@ -616,6 +618,12 @@ func (bm *BluebeamManager) ConfigurePostInstall(revuDir, extractDir, bpxProfileP
 		emit("Verified UserPreferences.xml SignInMethod=SystemBrowser for native Linux browser OAuth.")
 	}
 
+	if err := filedialog.EnsurePrefixBinaries(driveC, revuDir); err != nil {
+		emit(fmt.Sprintf("Warning deploying native file dialog shim: %v", err))
+	} else {
+		emit("Deployed native Linux file dialog COM bridge and file-manager reveal shim.")
+	}
+
 	if bpxProfilePath != "" && fileExists(bpxProfilePath) {
 		bpxName := filepath.Base(bpxProfilePath)
 		progDataDir := filepath.Join(driveC, "ProgramData", "Bluebeam Software", "Bluebeam Revu", "21", "Revu")
@@ -967,14 +975,36 @@ func (bm *BluebeamManager) Launch(args ...string) error {
 	}
 
 	// Before primary launch (not an OAuth callback into an already-running Revu.exe),
-	// self-heal XDG revusignin:// handler, WineBrowser/TLS 1.2 registry, and SystemBrowser SignInMethod.
+	// self-heal XDG revusignin:// handler, WineBrowser/TLS 1.2/COM dialog registry,
+	// native explorer shim, SystemBrowser SignInMethod, and host dialog bridge.
+	var extraEnv map[string]string
+	nativeDisabled := bm.Config.DisableNativeDialogs || os.Getenv("LINBEAM_NATIVE_DIALOG") == "0"
+
 	if !isProtocolCallback && !isRevuRunning() {
 		desktop.EnsureProtocolHandlers()
+		_ = filedialog.EnsurePrefixBinaries(bm.Engine.DriveCPath(), filepath.Dir(exePath))
 		bm.Engine.EnsureSignInRegistryConfigured()
 		bm.EnsureUserPreferencesSignInMethod()
+
+		if nativeDisabled {
+			extraEnv = map[string]string{"LINBEAM_NATIVE_DIALOG": "0"}
+		} else if runtime.GOOS == "linux" {
+			if srv, err := filedialog.StartServer(bm.Engine.WinePrefixPath()); err == nil {
+				defer srv.Close()
+				if cfgPath, cErr := filedialog.WriteBridgeConfig(bm.Engine.DriveCPath(), srv.Port(), srv.Token()); cErr == nil {
+					defer os.Remove(cfgPath)
+				}
+				extraEnv = map[string]string{
+					"LINBEAM_DIALOG_PORT":  strconv.Itoa(srv.Port()),
+					"LINBEAM_DIALOG_TOKEN": srv.Token(),
+				}
+			}
+		}
+	} else if nativeDisabled {
+		extraEnv = map[string]string{"LINBEAM_NATIVE_DIALOG": "0"}
 	}
 
-	return bm.Engine.RunWine(exePath, wineArgs...)
+	return bm.Engine.RunWineWithEnv(extraEnv, exePath, wineArgs...)
 }
 
 func downloadSimple(url, destPath string) error {
