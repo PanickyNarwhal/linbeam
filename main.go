@@ -2,13 +2,16 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/PanickyNarwhal/linbeam/pkg/config"
 	"github.com/PanickyNarwhal/linbeam/pkg/desktop"
+	"github.com/PanickyNarwhal/linbeam/pkg/filedialog"
 	"github.com/PanickyNarwhal/linbeam/pkg/installer"
 	"github.com/PanickyNarwhal/linbeam/pkg/proton"
 	"github.com/PanickyNarwhal/linbeam/pkg/updater"
@@ -163,6 +166,33 @@ func main() {
 	case "status":
 		printStatus(cfg, engine, bm)
 
+	case "test-dialog":
+		mode := "open"
+		if len(args) > 1 {
+			mode = args[1]
+		}
+		logFile := filepath.Join(cfg.DataDir, "filedialog.log")
+		filedialog.ResetLog(logFile)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		resp := filedialog.TestNativeDialog(ctx, mode)
+		cancel()
+
+		fmt.Printf("Status      : %s\n", resp.Status)
+		fmt.Printf("FilterIndex : %d\n", resp.FilterIndex)
+		for i, p := range resp.Paths {
+			wp := filedialog.UnixToWinePath(engine.WinePrefixPath(), p)
+			fmt.Printf("Path[%d]     : %s (Wine: %s)\n", i, p, wp)
+		}
+		if lp := filedialog.LogPath(); lp != "" {
+			fmt.Printf("\nLog (%s):\n", lp)
+			if data, readErr := os.ReadFile(lp); readErr == nil {
+				fmt.Print(string(data))
+			}
+		}
+		if resp.Status == "fallback" {
+			os.Exit(1)
+		}
+
 	case "help", "--help", "-h":
 		printUsage()
 
@@ -290,6 +320,14 @@ func printStatus(cfg *config.Config, engine *proton.Engine, bm *installer.Bluebe
 		fmt.Printf("Revu Executable : %s\n", exePath)
 	}
 	fmt.Printf(".NET 4.8 Ready  : %v\n", bm.HasDotNet48())
+	signInDesc := "system (SystemBrowser, US region only)"
+	switch cfg.EffectiveSignInMethod() {
+	case config.SignInMethodEmbedded:
+		signInDesc = "embedded (ModalBrowser / WebView2)"
+	case config.SignInMethodManual:
+		signInDesc = "manual (preserve UserPreferences.xml)"
+	}
+	fmt.Printf("Sign-In Method  : %s\n", signInDesc)
 	fmt.Println("\nDiscovered Payloads:")
 	fmt.Printf("  Revu 21 MSI   : %s\n", orNone(payloads.RevuMSI))
 	fmt.Printf("  OCR 21 MSI    : %s\n", orNone(payloads.OCRMSI))
@@ -313,8 +351,10 @@ Usage:
   linbeam setup [path-to-revu.msi] Run guided CLI installation (Proton-GE + .NET 4.8 + MSI patch + Revu 21)
   linbeam update [--full]          Pull latest launcher binary, Proton-GE (amd64), and update prefix/shortcuts
   linbeam download                 Pull and unpack official Bluebeam x64 MSI ZIP (bluebeam.com/MSIdeployx64)
-  linbeam launch [file.pdf ...]    Launch Bluebeam Revu 21 directly
+  linbeam launch [--embedded-signin|--system-signin|--manual-signin] [file.pdf ...]
+                                   Launch Bluebeam Revu 21 directly
   linbeam status                   Show runner, prefix, and payload detection status
+  linbeam test-dialog [open|save|folder] Test native Linux file/folder dialog backend
   linbeam proton                   List or download latest GE-Proton runner
   linbeam prereqs                  Install prefix prerequisites only (.NET 4.8, VC++, DXVK, Fonts)
   linbeam repair                   Re-run WebView2 runtime extraction & Safe.enx post-install setup
@@ -322,5 +362,8 @@ Usage:
   linbeam winecfg                  Open winecfg for the Proton-GE prefix
   linbeam shortcut                 Create Linux desktop shortcut & PDF/Studio associations
   linbeam kill                     Stop all Wine processes in the prefix
-  linbeam reset                    Delete and reset the Wine prefix`)
+  linbeam reset                    Delete and reset the Wine prefix
+
+Sign-In Method (config.json "sign_in_method" or LINBEAM_SIGN_IN_METHOD):
+  system (default, US region only), embedded (ModalBrowser / WebView2 for non-US regions), manual (preserve XML)`)
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
 
 	"github.com/PanickyNarwhal/linbeam/pkg/config"
@@ -72,6 +73,7 @@ func (s *AppServer) StartGUI() error {
 	mux.Handle("/", http.FileServer(http.FS(uiSub)))
 	mux.HandleFunc("/api/status", s.handleStatus)
 	mux.HandleFunc("/api/select-runner", s.handleSelectRunner)
+	mux.HandleFunc("/api/sign-in-method", s.handleSetSignInMethod)
 	mux.HandleFunc("/api/download-proton", s.handleDownloadProton)
 	mux.HandleFunc("/api/download-bluebeam", s.handleDownloadBluebeam)
 	mux.HandleFunc("/api/install-bluebeam", s.handleInstallBluebeam)
@@ -145,6 +147,37 @@ func (s *AppServer) handleSelectRunner(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+}
+
+func (s *AppServer) handleSetSignInMethod(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		Method string `json:"method"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	method, ok := config.ParseSignInMethod(req.Method)
+	if !ok {
+		http.Error(w, "invalid sign-in method (expected system, embedded, or manual)", http.StatusBadRequest)
+		return
+	}
+
+	s.cfg.SignInMethod = method
+	_ = s.cfg.Save()
+	s.bluebeam.EnsureUserPreferencesSignInMethod()
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"ok":     true,
+		"method": method,
+	})
 }
 
 func (s *AppServer) handleDownloadProton(w http.ResponseWriter, r *http.Request) {
@@ -386,11 +419,30 @@ func (s *AppServer) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	go func() {
-		if err := s.bluebeam.Launch(); err != nil {
-			fmt.Fprintf(os.Stderr, "Launch error: %v\n", err)
+	launchedDetached := false
+	if runtime.GOOS == "linux" {
+		if exePath, err := desktop.ResolveExecutablePath(); err == nil && exePath != "" {
+			if st, statErr := os.Stat(exePath); statErr == nil && !st.IsDir() {
+				cmd := exec.Command(exePath, "launch")
+				cmd.Stdout = os.Stdout
+				cmd.Stderr = os.Stderr
+				if startErr := cmd.Start(); startErr == nil {
+					launchedDetached = true
+					go func(c *exec.Cmd) { _ = c.Wait() }(cmd)
+				} else {
+					fmt.Fprintf(os.Stderr, "Detached launch error (%s): %v\n", exePath, startErr)
+				}
+			}
 		}
-	}()
+	}
+
+	if !launchedDetached {
+		go func() {
+			if err := s.bluebeam.Launch(); err != nil {
+				fmt.Fprintf(os.Stderr, "Launch error: %v\n", err)
+			}
+		}()
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]bool{"launched": true})

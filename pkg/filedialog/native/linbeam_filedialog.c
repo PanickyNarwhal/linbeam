@@ -17,6 +17,7 @@
 #include <objbase.h>
 #include <shobjidl.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -44,6 +45,69 @@ static volatile LONG g_moduleRefCount = 0;
 
 static int guid_eq(const GUID *a, const GUID *b) {
     return a && b && memcmp(a, b, sizeof(GUID)) == 0;
+}
+
+static void lfd_log(const char *fmt, ...) {
+    WCHAR logPath[MAX_PATH];
+    DWORD n;
+    HANDLE hFile;
+    char msg[896];
+    char line[1024];
+    va_list ap;
+    int hdrLen;
+    int msgLen;
+    int totalLen;
+    DWORD written = 0;
+
+    n = GetEnvironmentVariableW(L"LINBEAM_DIALOG_LOG", logPath, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) {
+        WCHAR winDir[MAX_PATH];
+        DWORD wn = GetWindowsDirectoryW(winDir, MAX_PATH - 32);
+        if (wn == 0 || wn >= MAX_PATH - 32) {
+            return;
+        }
+        wcscpy(logPath, winDir);
+        wcscat(logPath, L"\\linbeam_dialog.log");
+        if (GetFileAttributesW(logPath) == INVALID_FILE_ATTRIBUTES) {
+            return;
+        }
+    }
+
+    msg[0] = '\0';
+    va_start(ap, fmt);
+    msgLen = _vsnprintf(msg, sizeof(msg) - 1, fmt, ap);
+    va_end(ap);
+    msg[sizeof(msg) - 1] = '\0';
+    if (msgLen < 0) {
+        msgLen = (int)strlen(msg);
+    } else if ((size_t)msgLen >= sizeof(msg)) {
+        msgLen = (int)(sizeof(msg) - 1);
+    }
+
+    hdrLen = sprintf(line, "[tid=%lu] ", (unsigned long)GetCurrentThreadId());
+    if (hdrLen < 0) {
+        hdrLen = 0;
+    }
+    if ((size_t)(hdrLen + msgLen + 2) > sizeof(line)) {
+        msgLen = (int)sizeof(line) - hdrLen - 2;
+        if (msgLen < 0) {
+            msgLen = 0;
+        }
+    }
+    if (msgLen > 0) {
+        memcpy(line + hdrLen, msg, (size_t)msgLen);
+    }
+    line[hdrLen + msgLen] = '\n';
+    totalLen = hdrLen + msgLen + 1;
+
+    hFile = CreateFileW(
+        logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL
+    );
+    if (hFile != INVALID_HANDLE_VALUE) {
+        WriteFile(hFile, line, (DWORD)totalLen, &written, NULL);
+        CloseHandle(hFile);
+    }
 }
 
 static WCHAR *dup_wstr_heap(const WCHAR *s) {
@@ -724,6 +788,7 @@ static int read_bridge_config(int *outPort, char *outToken, size_t tokenCap) {
 
     n = GetEnvironmentVariableW(L"LINBEAM_NATIVE_DIALOG", disableEnv, 16);
     if (n > 0 && wcscmp(disableEnv, L"0") == 0) {
+        lfd_log("read_bridge_config disabled via LINBEAM_NATIVE_DIALOG=0");
         return 0;
     }
 
@@ -734,6 +799,7 @@ static int read_bridge_config(int *outPort, char *outToken, size_t tokenCap) {
             int conv = WideCharToMultiByte(CP_UTF8, 0, wTok, -1, outToken, (int)tokenCap, NULL, NULL);
             if (conv > 1) {
                 *outPort = portVal;
+                lfd_log("read_bridge_config loaded from env port=%d", portVal);
                 return 1;
             }
         }
@@ -741,15 +807,18 @@ static int read_bridge_config(int *outPort, char *outToken, size_t tokenCap) {
 
     n = GetWindowsDirectoryW(winDir, MAX_PATH);
     if (n == 0 || n >= MAX_PATH - 32) {
+        lfd_log("read_bridge_config GetWindowsDirectoryW failed");
         return 0;
     }
     wcscpy(cfgPath, winDir);
     wcscat(cfgPath, L"\\linbeam_dialog.cfg");
     hFile = CreateFileW(cfgPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hFile == INVALID_HANDLE_VALUE) {
+        lfd_log("read_bridge_config CreateFileW failed err=%lu", (unsigned long)GetLastError());
         return 0;
     }
     if (!ReadFile(hFile, buf, sizeof(buf) - 1, &readBytes, NULL) || readBytes == 0) {
+        lfd_log("read_bridge_config ReadFile failed err=%lu", (unsigned long)GetLastError());
         CloseHandle(hFile);
         return 0;
     }
@@ -769,6 +838,7 @@ static int read_bridge_config(int *outPort, char *outToken, size_t tokenCap) {
     }
     portVal = atoi(line1);
     if (portVal <= 0 || portVal > 65535) {
+        lfd_log("read_bridge_config invalid port in cfg");
         return 0;
     }
 
@@ -781,10 +851,12 @@ static int read_bridge_config(int *outPort, char *outToken, size_t tokenCap) {
     }
     *p = '\0';
     if (!*line2 || strlen(line2) >= tokenCap) {
+        lfd_log("read_bridge_config invalid token in cfg");
         return 0;
     }
     strcpy(outToken, line2);
     *outPort = portVal;
+    lfd_log("read_bridge_config loaded from cfg port=%d", portVal);
     return 1;
 }
 
@@ -1019,11 +1091,13 @@ static DWORD WINAPI bridge_http_worker(LPVOID param) {
     memset(&respBuf, 0, sizeof(respBuf));
 
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        lfd_log("bridge_http_worker WSAStartup failed");
         return 0;
     }
 
     sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock == INVALID_SOCKET) {
+        lfd_log("bridge_http_worker socket failed err=%d", WSAGetLastError());
         WSACleanup();
         return 0;
     }
@@ -1034,6 +1108,7 @@ static DWORD WINAPI bridge_http_worker(LPVOID param) {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
     if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        lfd_log("bridge_http_worker connect(127.0.0.1:%d) failed err=%d", ctx->port, WSAGetLastError());
         closesocket(sock);
         WSACleanup();
         return 0;
@@ -1053,6 +1128,7 @@ static DWORD WINAPI bridge_http_worker(LPVOID param) {
     );
 
     if (send(sock, hdr, hdrLen, 0) != hdrLen) {
+        lfd_log("bridge_http_worker send header failed err=%d", WSAGetLastError());
         closesocket(sock);
         WSACleanup();
         return 0;
@@ -1061,6 +1137,7 @@ static DWORD WINAPI bridge_http_worker(LPVOID param) {
     while (sentTotal < ctx->jsonLen) {
         int chunk = send(sock, ctx->jsonBody + sentTotal, (int)(ctx->jsonLen - sentTotal), 0);
         if (chunk <= 0) {
+            lfd_log("bridge_http_worker send body failed err=%d", WSAGetLastError());
             closesocket(sock);
             WSACleanup();
             return 0;
@@ -1091,8 +1168,11 @@ static DWORD WINAPI bridge_http_worker(LPVOID param) {
     closesocket(sock);
     WSACleanup();
 
-    if (respBuf.data && !parse_bridge_http_response(respBuf.data, respBuf.len, ctx)) {
+    if (!respBuf.data || !parse_bridge_http_response(respBuf.data, respBuf.len, ctx)) {
+        lfd_log("bridge_http_worker parse_bridge_http_response failed len=%lu", (unsigned long)respBuf.len);
         ctx->outcome = BRIDGE_FALLBACK;
+    } else {
+        lfd_log("bridge_http_worker outcome=%d paths=%u filterIndex=%u", (int)ctx->outcome, ctx->pathCount, ctx->filterIndex);
     }
     buf_free(&respBuf);
     return 0;
@@ -1136,22 +1216,27 @@ static HRESULT lfd_fallback_show(LinuxFileDialog *self, HWND hwndOwner) {
     HRESULT hr;
 
     memset(realCookies, 0, sizeof(realCookies));
+    lfd_log("lfd_fallback_show invoked isSave=%d", (int)self->isSave);
 
     hComdlg = LoadLibraryW(L"comdlg32.dll");
     if (!hComdlg) {
+        lfd_log("lfd_fallback_show LoadLibraryW(comdlg32.dll) failed err=%lu", (unsigned long)GetLastError());
         return E_FAIL;
     }
     pfnGetClass = (PFN_DllGetClassObject)GetProcAddress(hComdlg, "DllGetClassObject");
     if (!pfnGetClass) {
+        lfd_log("lfd_fallback_show GetProcAddress(DllGetClassObject) failed");
         return E_FAIL;
     }
     hr = pfnGetClass(clsid, &LFD_IID_IClassFactory, (void **)&pCF);
     if (FAILED(hr) || !pCF) {
+        lfd_log("lfd_fallback_show pfnGetClass failed hr=0x%08lx", (unsigned long)hr);
         return FAILED(hr) ? hr : E_FAIL;
     }
     hr = pCF->lpVtbl->CreateInstance(pCF, NULL, &LFD_IID_IFileDialog, (void **)&pReal);
     pCF->lpVtbl->Release(pCF);
     if (FAILED(hr) || !pReal) {
+        lfd_log("lfd_fallback_show CreateInstance failed hr=0x%08lx", (unsigned long)hr);
         return FAILED(hr) ? hr : E_FAIL;
     }
 
@@ -1265,6 +1350,7 @@ static HRESULT lfd_fallback_show(LinuxFileDialog *self, HWND hwndOwner) {
         }
     }
     pReal->lpVtbl->Release(pReal);
+    lfd_log("lfd_fallback_show done hr=0x%08lx", (unsigned long)hr);
     return hr;
 }
 
@@ -1309,7 +1395,10 @@ static HRESULT lfd_Show(LinuxFileDialog *self, HWND hwndOwner) {
     int attempts = 0;
     HRESULT hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
 
+    lfd_log("lfd_Show isSave=%d options=0x%08lx filters=%u", (int)self->isSave, (unsigned long)self->options, self->filterCount);
+
     if (!read_bridge_config(&port, token, sizeof(token))) {
+        lfd_log("lfd_Show config unavailable -> fallback");
         return lfd_fallback_show(self, hwndOwner);
     }
 
@@ -1375,6 +1464,7 @@ static HRESULT lfd_Show(LinuxFileDialog *self, HWND hwndOwner) {
 
         if (ctx.outcome == BRIDGE_FALLBACK) {
             UINT pi;
+            lfd_log("lfd_Show bridge requested fallback");
             for (pi = 0; pi < ctx.pathCount; pi++) {
                 free_wstr_heap(&ctx.paths[pi]);
             }
@@ -1390,6 +1480,7 @@ static HRESULT lfd_Show(LinuxFileDialog *self, HWND hwndOwner) {
 
         if (ctx.outcome == BRIDGE_CANCEL || ctx.pathCount == 0) {
             UINT pi;
+            lfd_log("lfd_Show cancelled outcome=%d paths=%u", (int)ctx.outcome, ctx.pathCount);
             for (pi = 0; pi < ctx.pathCount; pi++) {
                 free_wstr_heap(&ctx.paths[pi]);
             }
@@ -1421,6 +1512,7 @@ static HRESULT lfd_Show(LinuxFileDialog *self, HWND hwndOwner) {
                 }
             }
             if (!cancelledByApp) {
+                lfd_log("lfd_Show succeeded paths=%u attempt=%d", self->resultCount, attempts + 1);
                 hr = S_OK;
                 break;
             }
@@ -1969,10 +2061,13 @@ HRESULT STDAPICALLTYPE DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID *p
     *ppv = NULL;
 
     if (guid_eq(rclsid, &LFD_CLSID_FileOpenDialog)) {
+        lfd_log("DllGetClassObject FileOpenDialog");
         isSave = FALSE;
     } else if (guid_eq(rclsid, &LFD_CLSID_FileSaveDialog)) {
+        lfd_log("DllGetClassObject FileSaveDialog");
         isSave = TRUE;
     } else {
+        lfd_log("DllGetClassObject unknown CLSID");
         return CLASS_E_CLASSNOTAVAILABLE;
     }
 

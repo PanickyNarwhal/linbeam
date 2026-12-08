@@ -32,15 +32,20 @@ jobs:
 
       - name: Rebuild Win64 COM & Explorer shims
         run: |
-          x86_64-w64-mingw32-gcc -shared -O2 -s -Wall \
+          x86_64-w64-mingw32-gcc -shared -O2 -s -Wall -static-libgcc \
             pkg/filedialog/native/linbeam_filedialog.c \
             pkg/filedialog/native/linbeam_filedialog.def \
             -o pkg/filedialog/native/linbeam_filedialog.dll \
             -lws2_32 -lole32 -luser32 -lshell32
-          x86_64-w64-mingw32-gcc -O2 -s -Wall -mwindows -municode \
+          x86_64-w64-mingw32-gcc -O2 -s -Wall -mwindows -municode -static-libgcc \
             pkg/filedialog/native/linbeam_explorer.c \
             -o pkg/filedialog/native/linbeam_explorer.exe \
             -lws2_32 -lshell32
+          x86_64-w64-mingw32-objdump -p pkg/filedialog/native/linbeam_filedialog.dll | grep -q "DllGetClassObject"
+          if x86_64-w64-mingw32-objdump -p pkg/filedialog/native/linbeam_filedialog.dll pkg/filedialog/native/linbeam_explorer.exe | grep -qiE "DLL Name:.*(libgcc|libwinpthread)"; then
+            echo "Unexpected runtime DLL dependency in Win64 shim!" >&2
+            exit 1
+          fi
 
       - name: Run Go Unit Tests
         run: go test -v ./...

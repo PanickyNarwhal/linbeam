@@ -14,12 +14,12 @@ echo "[1/4] Building native PE shims and static Linux amd64 binary..."
 cd "${REPO_ROOT}"
 if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
     echo "Compiling linbeam_filedialog.dll and linbeam_explorer.exe with MinGW-w64..."
-    x86_64-w64-mingw32-gcc -shared -O2 -s -Wall \
+    x86_64-w64-mingw32-gcc -shared -O2 -s -Wall -static-libgcc \
         pkg/filedialog/native/linbeam_filedialog.c \
         pkg/filedialog/native/linbeam_filedialog.def \
         -o pkg/filedialog/native/linbeam_filedialog.dll \
         -lws2_32 -lole32 -luser32 -lshell32
-    x86_64-w64-mingw32-gcc -O2 -s -Wall -mwindows -municode \
+    x86_64-w64-mingw32-gcc -O2 -s -Wall -mwindows -municode -static-libgcc \
         pkg/filedialog/native/linbeam_explorer.c \
         -o pkg/filedialog/native/linbeam_explorer.exe \
         -lws2_32 -lshell32

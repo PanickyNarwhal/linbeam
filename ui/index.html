@@ -802,6 +802,15 @@
       </div>
 
       <div>
+        <label class="eyebrow" for="signInMethodSelect">Bluebeam ID Sign-In Method</label>
+        <select id="signInMethodSelect" onchange="selectSignInMethod(this.value)">
+          <option value="system">System Browser — Native Linux Browser (US Region Only)</option>
+          <option value="embedded">Embedded WebView2 (ModalBrowser — Non-US Regions)</option>
+          <option value="manual">Manual — Preserve UserPreferences.xml</option>
+        </select>
+      </div>
+
+      <div>
         <span class="eyebrow">Prefix Maintenance & Diagnostics</span>
         <div style="display:flex; gap:8px; flex-wrap:wrap;">
           <button onclick="updateAll(false)">Pull Latest Launcher &amp; Update All</button>
@@ -920,6 +929,7 @@
     document.getElementById('infoInstalled').textContent = appState.revu_installed ? 'Installed & Patched' : 'Not Installed';
     document.getElementById('infoPrefix').textContent = appState.config ? appState.config.prefix_dir : '—';
     document.getElementById('infoExe').textContent = appState.revu_exe || 'Not found';
+    document.getElementById('signInMethodSelect').value = (appState.config && appState.config.sign_in_method) ? appState.config.sign_in_method : 'system';
     document.getElementById('btnLaunch').disabled = !appState.revu_installed;
   }
 
@@ -1055,6 +1065,21 @@
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({name})
     });
+    await refreshState();
+  }
+
+  async function selectSignInMethod(method) {
+    if (!method) return;
+    const res = await fetch('/api/sign-in-method', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({method})
+    });
+    const logEl = document.getElementById('logConsole');
+    if (res.ok) {
+      logEl.textContent += `\nUpdated Bluebeam ID sign-in method to "${method}".`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
     await refreshState();
   }
 

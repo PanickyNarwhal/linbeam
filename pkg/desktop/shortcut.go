@@ -136,9 +136,48 @@ func EnsureProtocolHandlers() {
 	if err != nil ||
 		!strings.Contains(s, "x-scheme-handler/revusignin") ||
 		!strings.Contains(s, "%U") ||
-		strings.Contains(s, "/.mount_") {
+		strings.Contains(s, "/.mount_") ||
+		!desktopExecBinaryExists(s) {
 		_ = CreateShortcut()
 	}
+}
+
+func desktopExecBinaryExists(content string) bool {
+	for _, rawLine := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "Exec=") {
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimPrefix(line, "Exec="))
+		if rest == "" {
+			return false
+		}
+		var binPath string
+		if strings.HasPrefix(rest, `"`) {
+			rest = rest[1:]
+			end := strings.IndexByte(rest, '"')
+			if end <= 0 {
+				return false
+			}
+			binPath = rest[:end]
+		} else {
+			fields := strings.Fields(rest)
+			if len(fields) == 0 {
+				return false
+			}
+			binPath = fields[0]
+		}
+		if binPath == "" {
+			return false
+		}
+		if filepath.IsAbs(binPath) {
+			st, statErr := os.Stat(binPath)
+			return statErr == nil && !st.IsDir()
+		}
+		_, lookErr := exec.LookPath(binPath)
+		return lookErr == nil
+	}
+	return false
 }
 
 // ShortcutExists returns true if ~/.local/share/applications/linbeam.desktop exists.

@@ -612,10 +612,22 @@ func (bm *BluebeamManager) ConfigurePostInstall(revuDir, extractDir, bpxProfileP
 		emit("Verified Safe.enx license configuration file in ProgramData.")
 	}
 
-	if updated := bm.EnsureUserPreferencesSignInMethod(); updated > 0 {
-		emit(fmt.Sprintf("Configured SystemBrowser OAuth sign-in in %d UserPreferences.xml file(s).", updated))
-	} else {
-		emit("Verified UserPreferences.xml SignInMethod=SystemBrowser for native Linux browser OAuth.")
+	effectiveSignIn := bm.Config.EffectiveSignInMethod()
+	switch effectiveSignIn {
+	case config.SignInMethodManual:
+		emit("Sign-in method set to manual; preserving existing UserPreferences.xml.")
+	case config.SignInMethodEmbedded:
+		if updated := bm.applySignInMethod(effectiveSignIn); updated > 0 {
+			emit(fmt.Sprintf("Configured ModalBrowser (embedded WebView2) sign-in in %d UserPreferences.xml file(s).", updated))
+		} else {
+			emit("Verified UserPreferences.xml SignInMethod=ModalBrowser (embedded WebView2).")
+		}
+	default:
+		if updated := bm.applySignInMethod(effectiveSignIn); updated > 0 {
+			emit(fmt.Sprintf("Configured SystemBrowser (US region) OAuth sign-in in %d UserPreferences.xml file(s).", updated))
+		} else {
+			emit("Verified UserPreferences.xml SignInMethod=SystemBrowser (US region) for native Linux browser OAuth.")
+		}
 	}
 
 	if err := filedialog.EnsurePrefixBinaries(driveC, revuDir); err != nil {
@@ -792,21 +804,25 @@ var (
 	reSignInMethodElem     = regexp.MustCompile(`(?is)<SignInMethod(\s[^>]*)?>.*?</SignInMethod>`)
 )
 
-// PatchUserPreferencesXML ensures <Revu><SignInMethod>SystemBrowser</SignInMethod></Revu>
-// is present inside <Record Key="PreferencesDictionary"> while preserving all existing preferences.
-// Setting Revu.SignInMethod=SystemBrowser makes Bluebeam Revu 21 use its built-in OAuth PKCE flow
-// in the native Linux web browser (with revusignin:// callback) instead of embedded WebView2 ModalBrowser.
-func PatchUserPreferencesXML(xmlBytes []byte) []byte {
+// PatchUserPreferencesXMLWithMethod sets <Revu><SignInMethod>{xmlValue}</SignInMethod></Revu>
+// inside <Record Key="PreferencesDictionary"> while preserving all existing preferences.
+func PatchUserPreferencesXMLWithMethod(xmlBytes []byte, xmlValue string) []byte {
+	val := strings.TrimSpace(xmlValue)
+	if val == "" {
+		val = "SystemBrowser"
+	}
+	tag := "<SignInMethod>" + val + "</SignInMethod>"
+
 	trimmed := bytes.TrimSpace(xmlBytes)
 	if len(trimmed) == 0 || !bytes.Contains(trimmed, []byte("<RevuUserPreferences")) {
-		return []byte(defaultUserPreferencesXML)
+		return []byte(strings.ReplaceAll(defaultUserPreferencesXML, "<SignInMethod>SystemBrowser</SignInMethod>", tag))
 	}
 
 	s := string(xmlBytes)
 
 	// 1. Expand self-closing <Record Key="PreferencesDictionary" /> if present
 	if reSelfClosingPrefsDict.MatchString(s) {
-		replacement := "<Record Key=\"PreferencesDictionary\">\n    <Revu>\n      <SignInMethod>SystemBrowser</SignInMethod>\n    </Revu>\n  </Record>"
+		replacement := "<Record Key=\"PreferencesDictionary\">\n    <Revu>\n      " + tag + "\n    </Revu>\n  </Record>"
 		return []byte(reSelfClosingPrefsDict.ReplaceAllString(s, replacement))
 	}
 
@@ -820,20 +836,20 @@ func PatchUserPreferencesXML(xmlBytes []byte) []byte {
 
 			var newDictBody string
 			if reSelfClosingRevu.MatchString(dictBody) {
-				newDictBody = reSelfClosingRevu.ReplaceAllString(dictBody, "<Revu>\n      <SignInMethod>SystemBrowser</SignInMethod>\n    </Revu>")
+				newDictBody = reSelfClosingRevu.ReplaceAllString(dictBody, "<Revu>\n      "+tag+"\n    </Revu>")
 			} else if revuLoc := reOpenRevuBlock.FindStringIndex(dictBody); revuLoc != nil {
 				revuBlock := dictBody[revuLoc[0]:revuLoc[1]]
 				var updatedRevu string
 				if reSignInMethodElem.MatchString(revuBlock) {
-					updatedRevu = reSignInMethodElem.ReplaceAllString(revuBlock, "<SignInMethod>SystemBrowser</SignInMethod>")
+					updatedRevu = reSignInMethodElem.ReplaceAllString(revuBlock, tag)
 				} else {
 					gtIdx := strings.IndexByte(revuBlock, '>')
-					updatedRevu = revuBlock[:gtIdx+1] + "\n      <SignInMethod>SystemBrowser</SignInMethod>" + revuBlock[gtIdx+1:]
+					updatedRevu = revuBlock[:gtIdx+1] + "\n      " + tag + revuBlock[gtIdx+1:]
 				}
 				newDictBody = dictBody[:revuLoc[0]] + updatedRevu + dictBody[revuLoc[1]:]
 			} else {
 				trimmedRight := strings.TrimRight(dictBody, " \t\r\n")
-				newDictBody = trimmedRight + "\n    <Revu>\n      <SignInMethod>SystemBrowser</SignInMethod>\n    </Revu>\n  "
+				newDictBody = trimmedRight + "\n    <Revu>\n      " + tag + "\n    </Revu>\n  "
 			}
 
 			return []byte(s[:bodyStart] + newDictBody + s[bodyEnd:])
@@ -842,17 +858,26 @@ func PatchUserPreferencesXML(xmlBytes []byte) []byte {
 
 	// 3. Fallback: insert <Record Key="PreferencesDictionary"> before </RevuUserPreferences>
 	if closeRoot := strings.LastIndex(s, "</RevuUserPreferences>"); closeRoot >= 0 {
-		insert := "  <Record Key=\"PreferencesDictionary\">\n    <Revu>\n      <SignInMethod>SystemBrowser</SignInMethod>\n    </Revu>\n  </Record>\n"
+		insert := "  <Record Key=\"PreferencesDictionary\">\n    <Revu>\n      " + tag + "\n    </Revu>\n  </Record>\n"
 		return []byte(s[:closeRoot] + insert + s[closeRoot:])
 	}
 
-	return []byte(defaultUserPreferencesXML)
+	return []byte(strings.ReplaceAll(defaultUserPreferencesXML, "<SignInMethod>SystemBrowser</SignInMethod>", tag))
 }
 
-// EnsureSignInMethodInDriveC updates or creates UserPreferences.xml across ProgramData and all
-// Wine user profiles in driveC so Revu.SignInMethod is set to SystemBrowser.
-func EnsureSignInMethodInDriveC(driveC string) int {
-	if !dirExists(driveC) {
+// PatchUserPreferencesXML ensures <Revu><SignInMethod>SystemBrowser</SignInMethod></Revu>
+// is present inside <Record Key="PreferencesDictionary"> while preserving all existing preferences.
+// Setting Revu.SignInMethod=SystemBrowser makes Bluebeam Revu 21 use its built-in OAuth PKCE flow
+// in the native Linux web browser (with revusignin:// callback) instead of embedded WebView2 ModalBrowser.
+func PatchUserPreferencesXML(xmlBytes []byte) []byte {
+	return PatchUserPreferencesXMLWithMethod(xmlBytes, "SystemBrowser")
+}
+
+// EnsureSignInMethodValueInDriveC updates or creates UserPreferences.xml across ProgramData and
+// all Wine user profiles in driveC so Revu.SignInMethod is set to xmlValue.
+func EnsureSignInMethodValueInDriveC(driveC, xmlValue string) int {
+	trimmedVal := strings.TrimSpace(xmlValue)
+	if trimmedVal == "" || !dirExists(driveC) {
 		return 0
 	}
 
@@ -863,7 +888,7 @@ func EnsureSignInMethodInDriveC(driveC string) int {
 		if err != nil && len(seedBytes) > 0 {
 			source = seedBytes
 		}
-		patched := PatchUserPreferencesXML(source)
+		patched := PatchUserPreferencesXMLWithMethod(source, trimmedVal)
 		if err != nil || !bytes.Equal(existing, patched) {
 			if mkErr := os.MkdirAll(filepath.Dir(path), 0755); mkErr == nil {
 				if wErr := os.WriteFile(path, patched, 0644); wErr == nil {
@@ -914,9 +939,26 @@ func EnsureSignInMethodInDriveC(driveC string) int {
 	return updatedCount
 }
 
-// EnsureUserPreferencesSignInMethod configures SystemBrowser sign-in across the active prefix.
+// EnsureSignInMethodInDriveC updates or creates UserPreferences.xml across ProgramData and all
+// Wine user profiles in driveC so Revu.SignInMethod is set to SystemBrowser.
+func EnsureSignInMethodInDriveC(driveC string) int {
+	return EnsureSignInMethodValueInDriveC(driveC, "SystemBrowser")
+}
+
+func (bm *BluebeamManager) applySignInMethod(method string) int {
+	switch config.NormalizeSignInMethod(method) {
+	case config.SignInMethodManual:
+		return 0
+	case config.SignInMethodEmbedded:
+		return EnsureSignInMethodValueInDriveC(bm.Engine.DriveCPath(), "ModalBrowser")
+	default:
+		return EnsureSignInMethodValueInDriveC(bm.Engine.DriveCPath(), "SystemBrowser")
+	}
+}
+
+// EnsureUserPreferencesSignInMethod applies the configured sign-in mode across the active prefix.
 func (bm *BluebeamManager) EnsureUserPreferencesSignInMethod() int {
-	return EnsureSignInMethodInDriveC(bm.Engine.DriveCPath())
+	return bm.applySignInMethod(bm.Config.EffectiveSignInMethod())
 }
 
 func isRevuRunning() bool {
@@ -924,7 +966,23 @@ func isRevuRunning() bool {
 		return false
 	}
 	out, err := exec.Command("pgrep", "-f", "Revu.exe").Output()
-	return err == nil && len(strings.TrimSpace(string(out))) > 0
+	if err != nil {
+		return false
+	}
+	selfPID := os.Getpid()
+	parentPID := os.Getppid()
+	for _, line := range strings.Split(string(out), "\n") {
+		pidStr := strings.TrimSpace(line)
+		if pidStr == "" {
+			continue
+		}
+		pid, convErr := strconv.Atoi(pidStr)
+		if convErr != nil || pid <= 0 || pid == selfPID || pid == parentPID {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // Launch starts Bluebeam Revu 21 inside the Proton-GE prefix, converting any Linux file arguments
@@ -943,6 +1001,7 @@ func (bm *BluebeamManager) Launch(args ...string) error {
 
 	var wineArgs []string
 	isProtocolCallback := false
+	signInOverride := ""
 
 	for _, raw := range args {
 		a := strings.TrimSpace(raw)
@@ -951,6 +1010,17 @@ func (bm *BluebeamManager) Launch(args ...string) error {
 		}
 
 		lower := strings.ToLower(a)
+		switch lower {
+		case "--embedded-signin":
+			signInOverride = config.SignInMethodEmbedded
+			continue
+		case "--system-signin":
+			signInOverride = config.SignInMethodSystem
+			continue
+		case "--manual-signin":
+			signInOverride = config.SignInMethodManual
+			continue
+		}
 		if strings.HasPrefix(lower, "revusignin:") ||
 			strings.HasPrefix(lower, "openspinrevu:") ||
 			strings.HasPrefix(lower, "bluebeam:") ||
@@ -976,32 +1046,58 @@ func (bm *BluebeamManager) Launch(args ...string) error {
 
 	// Before primary launch (not an OAuth callback into an already-running Revu.exe),
 	// self-heal XDG revusignin:// handler, WineBrowser/TLS 1.2/COM dialog registry,
-	// native explorer shim, SystemBrowser SignInMethod, and host dialog bridge.
+	// native explorer shim, configured SignInMethod, and host dialog bridge.
 	var extraEnv map[string]string
 	nativeDisabled := bm.Config.DisableNativeDialogs || os.Getenv("LINBEAM_NATIVE_DIALOG") == "0"
+	revuRunning := isRevuRunning()
 
-	if !isProtocolCallback && !isRevuRunning() {
+	if !isProtocolCallback && !revuRunning {
+		effectiveSignIn := bm.Config.EffectiveSignInMethod()
+		if signInOverride != "" {
+			effectiveSignIn = signInOverride
+		}
+		if runtime.GOOS == "linux" {
+			filedialog.ResetLog(filepath.Join(bm.Config.DataDir, "filedialog.log"))
+			filedialog.Logf("Launch starting exe=%q args=%d native_disabled=%v sign_in=%s", exePath, len(wineArgs), nativeDisabled, effectiveSignIn)
+		}
 		desktop.EnsureProtocolHandlers()
-		_ = filedialog.EnsurePrefixBinaries(bm.Engine.DriveCPath(), filepath.Dir(exePath))
+		if err := filedialog.EnsurePrefixBinaries(bm.Engine.DriveCPath(), filepath.Dir(exePath)); err != nil {
+			filedialog.Logf("EnsurePrefixBinaries error: %v", err)
+		}
 		bm.Engine.EnsureSignInRegistryConfigured()
-		bm.EnsureUserPreferencesSignInMethod()
+		bm.applySignInMethod(effectiveSignIn)
 
 		if nativeDisabled {
+			filedialog.Logf("Native dialogs disabled via config/env; setting LINBEAM_NATIVE_DIALOG=0")
 			extraEnv = map[string]string{"LINBEAM_NATIVE_DIALOG": "0"}
 		} else if runtime.GOOS == "linux" {
-			if srv, err := filedialog.StartServer(bm.Engine.WinePrefixPath()); err == nil {
+			winDir := filepath.Join(bm.Engine.DriveCPath(), "windows")
+			if dirExists(winDir) {
+				_ = os.WriteFile(filepath.Join(winDir, "linbeam_dialog.log"), nil, 0600)
+			}
+			if srv, err := filedialog.StartServer(bm.Engine.WinePrefixPath()); err != nil {
+				filedialog.Logf("StartServer failed: %v", err)
+			} else {
 				defer srv.Close()
-				if cfgPath, cErr := filedialog.WriteBridgeConfig(bm.Engine.DriveCPath(), srv.Port(), srv.Token()); cErr == nil {
+				if cfgPath, cErr := filedialog.WriteBridgeConfig(bm.Engine.DriveCPath(), srv.Port(), srv.Token()); cErr != nil {
+					filedialog.Logf("WriteBridgeConfig failed: %v", cErr)
+				} else {
 					defer os.Remove(cfgPath)
 				}
 				extraEnv = map[string]string{
 					"LINBEAM_DIALOG_PORT":  strconv.Itoa(srv.Port()),
 					"LINBEAM_DIALOG_TOKEN": srv.Token(),
+					"LINBEAM_DIALOG_LOG":   `C:\windows\linbeam_dialog.log`,
 				}
 			}
 		}
-	} else if nativeDisabled {
-		extraEnv = map[string]string{"LINBEAM_NATIVE_DIALOG": "0"}
+	} else {
+		if runtime.GOOS == "linux" && !isProtocolCallback && revuRunning {
+			filedialog.Logf("Launch skipped bridge setup: Revu.exe is already running")
+		}
+		if nativeDisabled {
+			extraEnv = map[string]string{"LINBEAM_NATIVE_DIALOG": "0"}
+		}
 	}
 
 	return bm.Engine.RunWineWithEnv(extraEnv, exePath, wineArgs...)

@@ -19,6 +19,11 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
+const (
+	portalBusName = "org.freedesktop.portal.Desktop"
+	portalObjPath = dbus.ObjectPath("/org/freedesktop/portal/desktop")
+)
+
 type portalFilterRule struct {
 	Type    uint32
 	Pattern string
@@ -40,6 +45,7 @@ func newPlatformBackend() Backend {
 
 func (b *linuxBackend) RunDialog(ctx context.Context, req DialogRequest) DialogResponse {
 	if resp, handled := runPortalDialog(ctx, req); handled {
+		Logf("RunDialog handled by portal status=%s paths=%d", resp.Status, len(resp.Paths))
 		return resp
 	}
 
@@ -55,20 +61,24 @@ func (b *linuxBackend) RunDialog(ctx context.Context, req DialogRequest) DialogR
 		switch tool {
 		case "kdialog":
 			if resp, handled := runKDialog(ctx, req); handled {
+				Logf("RunDialog handled by kdialog status=%s paths=%d", resp.Status, len(resp.Paths))
 				return resp
 			}
 		case "zenity":
 			if resp, handled := b.runZenity(ctx, req); handled {
+				Logf("RunDialog handled by zenity status=%s paths=%d", resp.Status, len(resp.Paths))
 				return resp
 			}
 		}
 	}
 
+	Logf("all native dialog backends failed; returning fallback")
 	return DialogResponse{Status: "fallback"}
 }
 
 func (b *linuxBackend) RevealPath(ctx context.Context, unixPath string, selectItem bool) bool {
 	if revealViaFileManager1(ctx, unixPath, selectItem) {
+		Logf("RevealPath handled by FileManager1 path=%q select=%v", unixPath, selectItem)
 		return true
 	}
 
@@ -81,8 +91,13 @@ func (b *linuxBackend) RevealPath(ctx context.Context, unixPath string, selectIt
 		cmd.Env = cleanHostEnv()
 		if err := cmd.Start(); err == nil {
 			go func(c *exec.Cmd) { _ = c.Wait() }(cmd)
+			Logf("RevealPath handled by xdg-open dir=%q", dirToOpen)
 			return true
+		} else {
+			Logf("xdg-open failed for %q: %v", dirToOpen, err)
 		}
+	} else {
+		Logf("xdg-open not found in PATH for %q: %v", dirToOpen, err)
 	}
 	return false
 }
@@ -90,49 +105,41 @@ func (b *linuxBackend) RevealPath(ctx context.Context, unixPath string, selectIt
 func runPortalDialog(ctx context.Context, req DialogRequest) (DialogResponse, bool) {
 	conn, err := dbus.ConnectSessionBus()
 	if err != nil {
+		Logf("portal ConnectSessionBus failed: %v", err)
 		return DialogResponse{}, false
 	}
 	defer conn.Close()
 
-	obj := conn.Object("org.freedesktop.portal.desktop", dbus.ObjectPath("/org/freedesktop/portal/desktop"))
+	obj := conn.Object(portalBusName, portalObjPath)
 
 	var portalVer uint32 = 1
 	if verVar, vErr := obj.GetProperty("org.freedesktop.portal.FileChooser.version"); vErr == nil {
 		if v, ok := verVar.Value().(uint32); ok {
 			portalVer = v
 		}
+	} else {
+		Logf("portal GetProperty FileChooser.version failed (defaulting to 1): %v", vErr)
 	}
 
 	// FileChooser folder picking via OpenFile(directory=true) requires portal version >= 3.
 	if req.Mode == "folder" && portalVer < 3 {
+		Logf("portal FileChooser.version=%d < 3; folder mode skipped", portalVer)
 		return DialogResponse{}, false
 	}
 
 	names := conn.Names()
 	if len(names) == 0 {
+		Logf("portal session bus returned no unique connection name")
 		return DialogResponse{}, false
 	}
 	senderClean := strings.ReplaceAll(strings.TrimPrefix(names[0], ":"), ".", "_")
-	tokBytes := make([]byte, 8)
-	_, _ = rand.Read(tokBytes)
-	handleToken := fmt.Sprintf("linbeam_%d_%s", os.Getpid(), hex.EncodeToString(tokBytes))
-	expectedReqPath := dbus.ObjectPath(fmt.Sprintf("/org/freedesktop/portal/desktop/request/%s/%s", senderClean, handleToken))
 
 	sigCh := make(chan *dbus.Signal, 4)
 	conn.Signal(sigCh)
 	defer conn.RemoveSignal(sigCh)
 
-	if err := conn.AddMatchSignal(
-		dbus.WithMatchSender("org.freedesktop.portal.desktop"),
-		dbus.WithMatchInterface("org.freedesktop.portal.Request"),
-		dbus.WithMatchMember("Response"),
-	); err != nil {
-		return DialogResponse{}, false
-	}
-
 	opts := map[string]dbus.Variant{
-		"handle_token": dbus.MakeVariant(handleToken),
-		"modal":        dbus.MakeVariant(true),
+		"modal": dbus.MakeVariant(true),
 	}
 	if lbl := strings.TrimSpace(strings.ReplaceAll(req.OKLabel, "&", "")); lbl != "" {
 		opts["accept_label"] = dbus.MakeVariant(lbl)
@@ -183,7 +190,7 @@ func runPortalDialog(ctx context.Context, req DialogRequest) (DialogResponse, bo
 		if req.InitialDir != "" {
 			opts["current_folder"] = dbus.MakeVariant(append([]byte(req.InitialDir), 0))
 		}
-		if base := filepath.Base(strings.TrimSpace(req.DefaultName)); base != "" && base != "." && base != "/" {
+		if base := filepath.Base(strings.TrimSpace(req.DefaultName)); base != "" && base != "." && base != "/" && !strings.ContainsAny(base, "*?") {
 			opts["current_name"] = dbus.MakeVariant(base)
 		}
 	default:
@@ -198,30 +205,82 @@ func runPortalDialog(ctx context.Context, req DialogRequest) (DialogResponse, bo
 		}
 	}
 
-	var returnedReqPath dbus.ObjectPath
-	call := obj.CallWithContext(ctx, method, 0, "", title, opts)
-	if call.Err != nil {
-		return DialogResponse{}, false
+	invokePortal := func(srcOpts map[string]dbus.Variant) (dbus.ObjectPath, dbus.ObjectPath, error) {
+		tokBytes := make([]byte, 8)
+		_, _ = rand.Read(tokBytes)
+		handleToken := fmt.Sprintf("linbeam_%d_%s", os.Getpid(), hex.EncodeToString(tokBytes))
+		expectedReqPath := dbus.ObjectPath(fmt.Sprintf("/org/freedesktop/portal/desktop/request/%s/%s", senderClean, handleToken))
+
+		if mErr := conn.AddMatchSignal(
+			dbus.WithMatchObjectPath(expectedReqPath),
+			dbus.WithMatchInterface("org.freedesktop.portal.Request"),
+			dbus.WithMatchMember("Response"),
+		); mErr != nil {
+			return "", "", fmt.Errorf("AddMatchSignal(%s): %w", expectedReqPath, mErr)
+		}
+
+		attemptOpts := make(map[string]dbus.Variant, len(srcOpts)+1)
+		for k, v := range srcOpts {
+			attemptOpts[k] = v
+		}
+		attemptOpts["handle_token"] = dbus.MakeVariant(handleToken)
+
+		var returnedReqPath dbus.ObjectPath
+		call := obj.CallWithContext(ctx, method, 0, "", title, attemptOpts)
+		if call.Err != nil {
+			return expectedReqPath, "", call.Err
+		}
+		_ = call.Store(&returnedReqPath)
+		return expectedReqPath, returnedReqPath, nil
 	}
-	_ = call.Store(&returnedReqPath)
+
+	expectedReqPath, returnedReqPath, callErr := invokePortal(opts)
+	if callErr != nil {
+		Logf("portal call %s failed (ver=%d filters=%d dir=%q): %v", method, portalVer, len(portalFilters), req.InitialDir, callErr)
+		if _, hasFilters := opts["filters"]; hasFilters || opts["current_filter"].Value() != nil {
+			noFilterOpts := make(map[string]dbus.Variant, len(opts))
+			for k, v := range opts {
+				if k == "filters" || k == "current_filter" {
+					continue
+				}
+				noFilterOpts[k] = v
+			}
+			expectedReqPath, returnedReqPath, callErr = invokePortal(noFilterOpts)
+			Logf("portal retry without filters %s err=%v", method, callErr)
+		}
+		if callErr != nil {
+			return DialogResponse{}, false
+		}
+	}
 
 	activeReqPath := expectedReqPath
 	if returnedReqPath != "" {
 		activeReqPath = returnedReqPath
+		if returnedReqPath != expectedReqPath {
+			if mErr := conn.AddMatchSignal(
+				dbus.WithMatchObjectPath(returnedReqPath),
+				dbus.WithMatchInterface("org.freedesktop.portal.Request"),
+				dbus.WithMatchMember("Response"),
+			); mErr != nil {
+				Logf("portal AddMatchSignal returned path %s failed: %v", returnedReqPath, mErr)
+			}
+		}
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = conn.Object("org.freedesktop.portal.desktop", activeReqPath).CallWithContext(
+			_ = conn.Object(portalBusName, activeReqPath).CallWithContext(
 				closeCtx, "org.freedesktop.portal.Request.Close", 0,
 			)
 			cancel()
+			Logf("portal context cancelled; closed %s", activeReqPath)
 			return DialogResponse{Status: "cancel"}, true
 
 		case sig, ok := <-sigCh:
 			if !ok || sig == nil {
+				Logf("portal signal channel closed unexpectedly")
 				return DialogResponse{Status: "fallback"}, false
 			}
 			if sig.Path != expectedReqPath && sig.Path != activeReqPath {
@@ -233,6 +292,7 @@ func runPortalDialog(ctx context.Context, req DialogRequest) (DialogResponse, bo
 
 			code, _ := sig.Body[0].(uint32)
 			if code != 0 {
+				Logf("portal Response code=%d -> cancel", code)
 				return DialogResponse{Status: "cancel"}, true
 			}
 
@@ -248,6 +308,7 @@ func runPortalDialog(ctx context.Context, req DialogRequest) (DialogResponse, bo
 				}
 			}
 			if len(unixPaths) == 0 {
+				Logf("portal Response code=0 with 0 uris -> cancel")
 				return DialogResponse{Status: "cancel"}, true
 			}
 
@@ -263,6 +324,7 @@ func runPortalDialog(ctx context.Context, req DialogRequest) (DialogResponse, bo
 				}
 			}
 
+			Logf("portal Response code=0 paths=%d filter_index=%d", len(unixPaths), selectedIdx)
 			return DialogResponse{
 				Status:      "ok",
 				FilterIndex: selectedIdx,
@@ -289,6 +351,7 @@ func extractPortalFilterName(v interface{}) string {
 func revealViaFileManager1(ctx context.Context, unixPath string, selectItem bool) bool {
 	conn, err := dbus.ConnectSessionBus()
 	if err != nil {
+		Logf("FileManager1 ConnectSessionBus failed: %v", err)
 		return false
 	}
 	defer conn.Close()
@@ -306,12 +369,17 @@ func revealViaFileManager1(ctx context.Context, unixPath string, selectItem bool
 	}
 
 	call := obj.CallWithContext(callCtx, method, 0, []string{uri}, "")
-	return call.Err == nil
+	if call.Err != nil {
+		Logf("FileManager1 %s(%s) failed: %v", method, uri, call.Err)
+		return false
+	}
+	return true
 }
 
 func runKDialog(ctx context.Context, req DialogRequest) (DialogResponse, bool) {
 	bin, err := exec.LookPath("kdialog")
 	if err != nil {
+		Logf("kdialog not found in PATH")
 		return DialogResponse{}, false
 	}
 
@@ -329,19 +397,18 @@ func runKDialog(ctx context.Context, req DialogRequest) (DialogResponse, bool) {
 	case "folder":
 		args = append(args, "--getexistingdirectory", startTarget)
 	case "save":
-		if req.DefaultName != "" {
-			startTarget = filepath.Join(startTarget, filepath.Base(req.DefaultName))
+		if base := filepath.Base(strings.TrimSpace(req.DefaultName)); base != "" && base != "." && base != "/" && !strings.ContainsAny(base, "*?") {
+			startTarget = filepath.Join(startTarget, base)
 		}
 		args = append(args, "--getsavefilename", startTarget)
 		if filterStr := FormatKDialogFilters(req.Filters); filterStr != "" {
 			args = append(args, filterStr)
 		}
 	default:
-		args = append(args, "--getopenfilename")
 		if req.Multiple {
 			args = append(args, "--multiple", "--separate-output")
 		}
-		args = append(args, startTarget)
+		args = append(args, "--getopenfilename", startTarget)
 		if filterStr := FormatKDialogFilters(req.Filters); filterStr != "" {
 			args = append(args, filterStr)
 		}
@@ -352,8 +419,13 @@ func runKDialog(ctx context.Context, req DialogRequest) (DialogResponse, bool) {
 	out, err := cmd.Output()
 	if err != nil {
 		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-			return DialogResponse{Status: "cancel"}, true
+		if errors.As(err, &exitErr) {
+			if exitErr.ExitCode() == 1 {
+				return DialogResponse{Status: "cancel"}, true
+			}
+			Logf("kdialog failed exit=%d stderr=%q", exitErr.ExitCode(), strings.TrimSpace(string(exitErr.Stderr)))
+		} else {
+			Logf("kdialog execution failed: %v", err)
 		}
 		return DialogResponse{}, false
 	}
@@ -368,6 +440,7 @@ func runKDialog(ctx context.Context, req DialogRequest) (DialogResponse, bool) {
 func (b *linuxBackend) runZenity(ctx context.Context, req DialogRequest) (DialogResponse, bool) {
 	bin, err := exec.LookPath("zenity")
 	if err != nil {
+		Logf("zenity not found in PATH")
 		return DialogResponse{}, false
 	}
 
@@ -394,12 +467,14 @@ func (b *linuxBackend) runZenity(ctx context.Context, req DialogRequest) (Dialog
 		if req.OverwritePrompt && !b.isZenity4OrNewer(bin) {
 			args = append(args, "--confirm-overwrite")
 		}
-		if req.DefaultName != "" && startTarget != "" {
-			args = append(args, "--filename="+filepath.Join(startTarget, filepath.Base(req.DefaultName)))
+		defBase := filepath.Base(strings.TrimSpace(req.DefaultName))
+		hasDefName := defBase != "" && defBase != "." && defBase != "/" && !strings.ContainsAny(defBase, "*?")
+		if hasDefName && startTarget != "" {
+			args = append(args, "--filename="+filepath.Join(startTarget, defBase))
 		} else if startTarget != "" {
 			args = append(args, "--filename="+strings.TrimRight(startTarget, "/")+"/")
-		} else if req.DefaultName != "" {
-			args = append(args, "--filename="+filepath.Base(req.DefaultName))
+		} else if hasDefName {
+			args = append(args, "--filename="+defBase)
 		}
 		args = append(args, FormatZenityFilters(req.Filters)...)
 	default:
@@ -417,8 +492,13 @@ func (b *linuxBackend) runZenity(ctx context.Context, req DialogRequest) (Dialog
 	out, err := cmd.Output()
 	if err != nil {
 		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && (exitErr.ExitCode() == 1 || exitErr.ExitCode() == 5) {
-			return DialogResponse{Status: "cancel"}, true
+		if errors.As(err, &exitErr) {
+			if exitErr.ExitCode() == 1 || exitErr.ExitCode() == 5 {
+				return DialogResponse{Status: "cancel"}, true
+			}
+			Logf("zenity failed exit=%d stderr=%q", exitErr.ExitCode(), strings.TrimSpace(string(exitErr.Stderr)))
+		} else {
+			Logf("zenity execution failed: %v", err)
 		}
 		return DialogResponse{}, false
 	}
@@ -471,7 +551,16 @@ func cleanHostEnv() []string {
 			strings.HasPrefix(key, "PROTON") ||
 			strings.HasPrefix(key, "STEAM_COMPAT") ||
 			key == "LD_LIBRARY_PATH" ||
-			key == "LD_PRELOAD" {
+			key == "LD_PRELOAD" ||
+			key == "APPIMAGE" ||
+			key == "APPDIR" ||
+			key == "OWD" ||
+			key == "ARGV0" ||
+			key == "QT_PLUGIN_PATH" ||
+			key == "QML2_IMPORT_PATH" ||
+			key == "GTK_PATH" ||
+			key == "GDK_PIXBUF_MODULE_FILE" ||
+			key == "GSETTINGS_SCHEMA_DIR" {
 			continue
 		}
 		out = append(out, item)

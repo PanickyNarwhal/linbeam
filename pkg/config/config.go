@@ -33,6 +33,46 @@ type Config struct {
 	RevuExePath          string `json:"revu_exe_path"`
 	FirstRunComplete     bool   `json:"first_run_complete"`
 	DisableNativeDialogs bool   `json:"disable_native_dialogs,omitempty"`
+	SignInMethod         string `json:"sign_in_method,omitempty"`
+}
+
+const (
+	SignInMethodSystem   = "system"
+	SignInMethodEmbedded = "embedded"
+	SignInMethodManual   = "manual"
+)
+
+// ParseSignInMethod parses a user-supplied sign-in mode or alias into a canonical value.
+func ParseSignInMethod(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", SignInMethodSystem, "systembrowser", "browser":
+		return SignInMethodSystem, true
+	case SignInMethodEmbedded, "modal", "modalbrowser", "webview", "webview2":
+		return SignInMethodEmbedded, true
+	case SignInMethodManual, "keep", "preserve", "none", "off":
+		return SignInMethodManual, true
+	default:
+		return "", false
+	}
+}
+
+// NormalizeSignInMethod returns the canonical sign-in mode or defaults to SignInMethodSystem.
+func NormalizeSignInMethod(raw string) string {
+	if norm, ok := ParseSignInMethod(raw); ok {
+		return norm
+	}
+	return SignInMethodSystem
+}
+
+// EffectiveSignInMethod resolves the active sign-in mode from LINBEAM_SIGN_IN_METHOD or Config.
+func (c *Config) EffectiveSignInMethod() string {
+	if env := strings.TrimSpace(os.Getenv("LINBEAM_SIGN_IN_METHOD")); env != "" {
+		return NormalizeSignInMethod(env)
+	}
+	if c == nil {
+		return SignInMethodSystem
+	}
+	return NormalizeSignInMethod(c.SignInMethod)
 }
 
 func configFilePath() (string, error) {

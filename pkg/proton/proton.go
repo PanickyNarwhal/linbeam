@@ -913,6 +913,7 @@ func (e *Engine) SetWindows10(onLine func(string)) error {
 
 	sysCtrl := `HKLM\System\CurrentControlSet\Control\Windows`
 	_ = e.RunWineStream(onLine, "reg", "add", sysCtrl, "/v", "CSDVersion", "/t", "REG_DWORD", "/d", "0", "/f")
+	_ = e.RunWineStream(onLine, "reg", "add", `HKCU\Software\Wine`, "/v", "Version", "/t", "REG_SZ", "/d", "win10", "/f")
 
 	return nil
 }
@@ -988,12 +989,12 @@ func (e *Engine) ApplyBluebeamRegistryOverrides(onLine func(string)) error {
 	return nil
 }
 
-const signInRegistryStampFile = "linbeam_desktop_v3.stamp"
+const signInRegistryStampFile = "linbeam_desktop_v4.stamp"
 
 // ApplySignInAndBrowserRegistry configures WineBrowser, http/https shell handlers, revusignin://
 // and openspinrevu:// URL protocols, SCHANNEL + .NET StrongCrypto TLS 1.2, WebView2 policy flags,
-// native Linux COM file/save dialogs (CLSID_FileOpenDialog/FileSaveDialog), and native folder opening
-// in a single regedit /S import.
+// Windows 10 Wine version, native Linux COM file/save dialogs (CLSID_FileOpenDialog/FileSaveDialog),
+// and native folder opening in a single regedit /S import.
 func (e *Engine) ApplySignInAndBrowserRegistry(onLine func(string)) error {
 	wrapperPath, _ := e.EnsureHostBrowserWrapper()
 	escapedWrapper := strings.ReplaceAll(strings.ReplaceAll(wrapperPath, `\`, `\\`), `"`, `\"`)
@@ -1003,12 +1004,25 @@ func (e *Engine) ApplySignInAndBrowserRegistry(onLine func(string)) error {
 	}
 
 	dialogRegBlock := ""
-	if err := filedialog.EnsureDialogDLL(e.DriveCPath()); err == nil {
+	if err := filedialog.EnsureDialogDLL(e.DriveCPath()); err != nil {
+		msg := fmt.Sprintf("Warning: failed to deploy linbeam_filedialog.dll: %v", err)
+		filedialog.Logf("%s", msg)
+		if onLine != nil {
+			onLine(msg)
+		}
+	} else {
 		dialogRegBlock = `
 [HKEY_CURRENT_USER\Software\Classes\CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}]
 @="File Open Dialog"
 
 [HKEY_CURRENT_USER\Software\Classes\CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}\InprocServer32]
+@="C:\\windows\\system32\\linbeam_filedialog.dll"
+"ThreadingModel"="Apartment"
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}]
+@="File Open Dialog"
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}\InprocServer32]
 @="C:\\windows\\system32\\linbeam_filedialog.dll"
 "ThreadingModel"="Apartment"
 
@@ -1018,10 +1032,20 @@ func (e *Engine) ApplySignInAndBrowserRegistry(onLine func(string)) error {
 [HKEY_CURRENT_USER\Software\Classes\CLSID\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}\InprocServer32]
 @="C:\\windows\\system32\\linbeam_filedialog.dll"
 "ThreadingModel"="Apartment"
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}]
+@="File Save Dialog"
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}\InprocServer32]
+@="C:\\windows\\system32\\linbeam_filedialog.dll"
+"ThreadingModel"="Apartment"
 `
 	}
 
 	regContent := fmt.Sprintf(`Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\Wine]
+"Version"="win10"
 
 [HKEY_CURRENT_USER\Software\Wine\WineBrowser]
 "Browsers"="%s"
@@ -1107,15 +1131,17 @@ func (e *Engine) ApplySignInAndBrowserRegistry(onLine func(string)) error {
 		return err
 	}
 
-	winDir := filepath.Join(e.DriveCPath(), "windows")
-	if dirExists(winDir) {
-		_ = os.WriteFile(filepath.Join(winDir, signInRegistryStampFile), []byte("ok\n"), 0644)
+	if dialogRegBlock != "" {
+		winDir := filepath.Join(e.DriveCPath(), "windows")
+		if dirExists(winDir) {
+			_ = os.WriteFile(filepath.Join(winDir, signInRegistryStampFile), []byte("ok\n"), 0644)
+		}
 	}
 	return nil
 }
 
 // EnsureSignInRegistryConfigured applies the Sign-In / WineBrowser / TLS 1.2 registry configuration
-// once on existing prefixes if the v2 stamp file is not yet present.
+// once on existing prefixes if the current stamp file is not yet present.
 func (e *Engine) EnsureSignInRegistryConfigured() {
 	_, _ = e.EnsureHostBrowserWrapper()
 	winDir := filepath.Join(e.DriveCPath(), "windows")

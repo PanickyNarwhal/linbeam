@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -172,6 +173,8 @@ func TestLiveWindowsCOMDialogAndExplorer(t *testing.T) {
 	}
 	defer srv.Close()
 
+	wineLog := filepath.Join(tmp, "win_dialog.log")
+	t.Setenv("LINBEAM_DIALOG_LOG", wineLog)
 	t.Setenv("LINBEAM_DIALOG_PORT", strconv.Itoa(srv.Port()))
 	t.Setenv("LINBEAM_DIALOG_TOKEN", srv.Token())
 
@@ -439,5 +442,14 @@ func TestLiveWindowsCOMDialogAndExplorer(t *testing.T) {
 	home, _ := os.UserHomeDir()
 	if home != "" && (sb.reveals[1].Path != home || sb.reveals[1].Select) {
 		t.Fatalf("reveal[1] = %+v, want path=%q select=false", sb.reveals[1], home)
+	}
+
+	logBytes, err := os.ReadFile(wineLog)
+	if err != nil {
+		t.Fatalf("expected DLL diagnostic log at %s: %v", wineLog, err)
+	}
+	logStr := string(logBytes)
+	if !strings.Contains(logStr, "DllGetClassObject") || !strings.Contains(logStr, "lfd_Show succeeded") {
+		t.Fatalf("unexpected DLL log contents:\n%s", logStr)
 	}
 }

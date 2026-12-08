@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -266,6 +267,10 @@ func TestServerAuthDialogAndReveal(t *testing.T) {
 			t.Fatalf("%s returned HTTP %d", endpoint, r.StatusCode)
 		}
 		out, _ := io.ReadAll(r.Body)
+		gotLen := r.Header.Get("Content-Length")
+		if gotLen != strconv.Itoa(len(out)) {
+			t.Fatalf("%s Content-Length = %q, want %d", endpoint, gotLen, len(out))
+		}
 		return string(out)
 	}
 
@@ -369,6 +374,55 @@ func TestEnsurePrefixBinariesAndConfig(t *testing.T) {
 	cfgData, _ := os.ReadFile(cfgPath)
 	if string(cfgData) != "41234\nabc123\n" {
 		t.Fatalf("unexpected bridge cfg content: %q", string(cfgData))
+	}
+}
+
+func TestPortalBusNameCaseSensitivity(t *testing.T) {
+	data, err := os.ReadFile("portal_linux.go")
+	if err != nil {
+		t.Fatalf("failed to read portal_linux.go: %v", err)
+	}
+	src := string(data)
+	if !strings.Contains(src, `"org.freedesktop.portal.Desktop"`) {
+		t.Fatalf("portal_linux.go must use capital-D org.freedesktop.portal.Desktop bus name")
+	}
+	// Strip valid lowercase object paths (/org/freedesktop/portal/desktop...) before checking bus name typos.
+	stripped := strings.ReplaceAll(src, "/org/freedesktop/portal/desktop", "")
+	if strings.Contains(stripped, "org.freedesktop.portal.desktop") {
+		t.Fatalf("portal_linux.go still contains lowercase org.freedesktop.portal.desktop bus name")
+	}
+}
+
+func TestDiagnosticLogging(t *testing.T) {
+	t.Cleanup(func() { ResetLog("") })
+
+	logFile := filepath.Join(t.TempDir(), "nested", "filedialog.log")
+	ResetLog(logFile)
+	if LogPath() != logFile {
+		t.Fatalf("LogPath = %q, want %q", LogPath(), logFile)
+	}
+
+	Logf("hello %s=%d", "port", 12345)
+	data, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("failed to read log file: %v", err)
+	}
+	if !strings.Contains(string(data), "hello port=12345\n") {
+		t.Fatalf("unexpected log contents: %q", string(data))
+	}
+
+	// Resetting to empty disables logging without touching the prior file.
+	ResetLog("")
+	if LogPath() != "" {
+		t.Fatalf("expected empty LogPath after ResetLog(\"\"), got %q", LogPath())
+	}
+	Logf("should not be appended")
+	after, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("failed to re-read log file: %v", err)
+	}
+	if strings.Contains(string(after), "should not be appended") {
+		t.Fatalf("Logf wrote after ResetLog(\"\"): %q", string(after))
 	}
 }
 
